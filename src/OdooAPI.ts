@@ -42,44 +42,20 @@ export class OdooAPI {
   }
 
   async authenticate() {
-    const response = await axios.post(`${this.baseUrl}/web/session/authenticate`, {
-      jsonrpc: "2.0",
-      method: "call",
-      params: {
-        db: this.db,
-        login: "juan@onprotec.com",
-        password: "9803"
-      }
-    });
-
-    if (response.data.error) {
-      console.error("Odoo Auth Error:", response.data.error);
-      throw new Error(response.data.error.data?.message || "Error de Autenticación");
-    }
-    
-    this.uid = response.data.result.uid;
+    // La autenticación se gestiona de forma segura en el backend (/api/odoo/call)
+    this.uid = 1;
   }
 
   async call(model: string, method: string, args: any[], kwargs: any = {}) {
-    if (!this.uid) {
-      await this.authenticate();
-    }
-
-    const response = await axios.post(`${this.baseUrl}/web/dataset/call_kw`, {
-      jsonrpc: "2.0",
-      method: "call",
-      params: {
-        model: model,
-        method: method,
-        args: args,
-        kwargs: kwargs
-      }
-    }, {
-      withCredentials: true // Importante para enviar la cookie session_id
+    const response = await axios.post('/api/odoo/call', {
+      model,
+      method,
+      args,
+      kwargs,
     });
 
     if (response.data.error) {
-      throw new Error(response.data.error.data?.message || "Error en llamada RPC");
+      throw new Error(response.data.error);
     }
 
     return response.data.result;
