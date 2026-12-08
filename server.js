@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -7,6 +8,7 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
+app.disable('x-powered-by');
 app.set('trust proxy', 1);
 
 const PORT = process.env.PORT || 80;
@@ -19,7 +21,11 @@ const JWT_SECRET = process.env.JWT_SECRET || '';
 const APP_ACCESS_TOKEN = process.env.APP_ACCESS_TOKEN || '';
 const APP_TOTP_SECRET = process.env.APP_TOTP_SECRET || '';
 const COOKIE_NAME = 'onp_vitrina_session';
+const PENDING_2FA_COOKIE = 'onp_vitrina_2fa_pending';
+const TOTP_ISSUER = 'OnProtec Vitrina';
+const USERS_STORE_PATH = process.env.USERS_STORE_PATH || path.join(__dirname, 'data', 'users.json');
 const SESSION_TTL_SECONDS = 12 * 60 * 60;
+const PENDING_2FA_TTL_SECONDS = 10 * 60;
 const LOGIN_WINDOW_MS = 15 * 60 * 1000;
 const MAX_LOGIN_ATTEMPTS = 10;
 
@@ -71,6 +77,120 @@ function constantTimeEquals(a, b) {
   const hashA = crypto.createHash('sha256').update(a, 'utf8').digest();
   const hashB = crypto.createHash('sha256').update(b, 'utf8').digest();
   return a.length === b.length && crypto.timingSafeEqual(hashA, hashB);
+}
+
+const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+
+function generateTotpSecret(numBytes = 20) {
+  const buf = crypto.randomBytes(numBytes);
+  let bits = 0;
+  let value = 0;
+  let out = '';
+  for (const byte of buf) {
+    value = (value << 8) | byte;
+    bits += 8;
+    while (bits >= 5) {
+      out += BASE32_ALPHABET[(value >>> (bits - 5)) & 31];
+      bits -= 5;
+    }
+  }
+  if (bits > 0) out += BASE32_ALPHABET[(value << (5 - bits)) & 31];
+  return out;
+}
+
+function buildOtpAuthUri(issuer, email, secret) {
+  const label = encodeURIComponent(`${issuer}:${email}`);
+  const iss = encodeURIComponent(issuer);
+  return `otpauth://totp/${label}?secret=${encodeURIComponent(secret)}&issuer=${iss}&algorithm=SHA1&digits=6&period=30`;
+}
+
+function hashUserPassword(plain) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = crypto.scryptSync(plain, salt, 64).toString('hex');
+  return `scrypt$${salt}$${derived}`;
+}
+
+function verifyUserPasswordHash(plain, stored) {
+  if (!plain || !stored || !stored.startsWith('scrypt$')) return false;
+  const parts = stored.split('$');
+  if (parts.length !== 3) return false;
+  try {
+    const expected = Buffer.from(parts[2], 'hex');
+    const actual = crypto.scryptSync(plain, parts[1], 64);
+    return expected.length === actual.length && crypto.timingSafeEqual(expected, actual);
+  } catch {
+    return false;
+  }
+}
+
+function loadUsersStore() {
+  try {
+    if (!fs.existsSync(USERS_STORE_PATH)) return {};
+    const raw = fs.readFileSync(USERS_STORE_PATH, 'utf8');
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch (err) {
+    console.warn('[vitrina/users] No se pudo leer users.json:', err.message);
+    return {};
+  }
+}
+
+function saveUsersStore(store) {
+  const dir = path.dirname(USERS_STORE_PATH);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmp = `${USERS_STORE_PATH}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(store, null, 2), 'utf8');
+  fs.renameSync(tmp, USERS_STORE_PATH);
+}
+
+function signPending2faJwt(email) {
+  if (!JWT_SECRET) throw new Error('JWT_SECRET no configurado');
+  const now = Math.floor(Date.now() / 1000);
+  const header = base64UrlEncode(JSON.stringify({ alg: 'HS256', typ: 'JWT' }));
+  const payload = base64UrlEncode(
+    JSON.stringify({ purpose: 'pending_2fa', email, app: 'vitrina', iat: now, exp: now + PENDING_2FA_TTL_SECONDS })
+  );
+  const data = `${header}.${payload}`;
+  const sig = base64UrlEncode(crypto.createHmac('sha256', JWT_SECRET).update(data).digest());
+  return `${data}.${sig}`;
+}
+
+function verifyPending2faJwt(token) {
+  if (!JWT_SECRET || !token || typeof token !== 'string') return null;
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  const [header, payload, sig] = parts;
+  const expectedSig = base64UrlEncode(
+    crypto.createHmac('sha256', JWT_SECRET).update(`${header}.${payload}`).digest()
+  );
+  const sigBuf = Buffer.from(sig, 'utf8');
+  const expectedBuf = Buffer.from(expectedSig, 'utf8');
+  if (sigBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(sigBuf, expectedBuf)) return null;
+  try {
+    const parsed = JSON.parse(base64UrlDecode(payload));
+    const now = Math.floor(Date.now() / 1000);
+    if (!parsed || parsed.purpose !== 'pending_2fa' || parsed.app !== 'vitrina' || typeof parsed.email !== 'string') return null;
+    if (typeof parsed.exp !== 'number' || parsed.exp <= now) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function buildNamedCookieHeader(req, name, value, maxAgeSeconds) {
+  const isSecure =
+    req.secure ||
+    req.headers['x-forwarded-proto'] === 'https' ||
+    process.env.NODE_ENV === 'production';
+  const parts = [
+    `${name}=${encodeURIComponent(value)}`,
+    'HttpOnly',
+    'SameSite=Lax',
+    'Path=/',
+    `Max-Age=${maxAgeSeconds}`,
+  ];
+  if (isSecure) parts.push('Secure');
+  return parts.join('; ');
 }
 
 function decodeBase32(secret) {
@@ -327,30 +447,140 @@ app.post('/api/auth/login', (req, res) => {
     return res.status(429).json({ error: 'Demasiados intentos fallidos. Espera unos minutos.' });
   }
 
-  if (!JWT_SECRET || !APP_ACCESS_TOKEN || !APP_TOTP_SECRET) {
+  if (!JWT_SECRET || !APP_ACCESS_TOKEN) {
     console.error(`[vitrina/audit] ${formatCaracasTime()} AUTH_MISCONFIGURED ip=${ip}`);
     return res.status(503).json({ error: 'Autenticación no configurada en el servidor' });
   }
 
   const email = String(req.body?.email || '').trim().toLowerCase();
-  const token = String(req.body?.token || '');
-  const totp = String(req.body?.totp || '').trim();
+  const password = String(req.body?.password ?? req.body?.token ?? '');
 
   const emailValid = /^[^\s@]+@onprotec\.com$/.test(email);
-  const tokenValid = constantTimeEquals(token, APP_ACCESS_TOKEN);
-  const totpValid = verifyTotp(totp, APP_TOTP_SECRET);
-
-  if (!emailValid || !tokenValid || !totpValid) {
+  if (!emailValid || !password) {
     recordFailedLogin(ip);
-    console.warn(`[vitrina/audit] ${formatCaracasTime()} LOGIN_FAIL ip=${ip} email=${email || 'empty'}`);
-    return res.status(401).json({ error: 'Credenciales, token o código 2FA inválidos' });
+    return res.status(401).json({ error: 'Usa tu correo @onprotec.com y contraseña válida' });
+  }
+
+  const users = loadUsersStore();
+  const userRec = users[email] || {};
+  const passwordValid = userRec.passwordHash
+    ? verifyUserPasswordHash(password, userRec.passwordHash)
+    : constantTimeEquals(password, APP_ACCESS_TOKEN);
+
+  if (!passwordValid) {
+    recordFailedLogin(ip);
+    console.warn(`[vitrina/audit] ${formatCaracasTime()} LOGIN_FAIL ip=${ip} email=${email}`);
+    return res.status(401).json({ error: 'Correo o contraseña incorrectos' });
   }
 
   loginAttempts.delete(ip);
+  const pendingJwt = signPending2faJwt(email);
+  res.setHeader('Set-Cookie', buildNamedCookieHeader(req, PENDING_2FA_COOKIE, pendingJwt, PENDING_2FA_TTL_SECONDS));
+
+  if (userRec.totpEnabled && userRec.totpSecret) {
+    return res.json({
+      require2faVerify: true,
+      email,
+      hasPersonalPassword: Boolean(userRec.passwordHash),
+    });
+  }
+
+  const secret = userRec.totpSecret || generateTotpSecret();
+  if (!userRec.totpSecret) {
+    users[email] = { ...userRec, totpSecret: secret, totpEnabled: false, updatedAt: new Date().toISOString() };
+    saveUsersStore(users);
+  }
+  return res.json({
+    require2faSetup: true,
+    email,
+    secret,
+    otpauthUri: buildOtpAuthUri(TOTP_ISSUER, email, secret),
+    hasPersonalPassword: Boolean(userRec.passwordHash),
+  });
+});
+
+app.post('/api/auth/2fa/verify', (req, res) => {
+  const ip = getClientIp(req);
+  const cookies = parseCookies(req);
+  const pending = verifyPending2faJwt(cookies[PENDING_2FA_COOKIE]);
+  if (!pending) {
+    return res.status(401).json({ error: 'Sesión 2FA expirada. Inicia sesión nuevamente.' });
+  }
+
+  const email = pending.email;
+  const totp = String(req.body?.totp || req.body?.code || '').trim();
+  const newPassword = String(req.body?.newPassword || '').trim();
+
+  const users = loadUsersStore();
+  const userRec = users[email] || {};
+  const personalValid = userRec.totpSecret ? verifyTotp(totp, userRec.totpSecret) : false;
+  const legacyValid = !userRec.totpEnabled && APP_TOTP_SECRET ? verifyTotp(totp, APP_TOTP_SECRET) : false;
+
+  if (!personalValid && !legacyValid) {
+    recordFailedLogin(ip);
+    console.warn(`[vitrina/audit] ${formatCaracasTime()} 2FA_FAIL ip=${ip} email=${email}`);
+    return res.status(401).json({ error: 'Código 2FA inválido. Verifica Google Authenticator o Authy.' });
+  }
+
+  if (newPassword && newPassword.length < 8) {
+    return res.status(400).json({ error: 'La nueva clave personal debe tener al menos 8 caracteres.' });
+  }
+
+  const updatedRec = {
+    ...userRec,
+    totpSecret: userRec.totpSecret || generateTotpSecret(),
+    totpEnabled: true,
+    updatedAt: new Date().toISOString(),
+  };
+  if (newPassword) {
+    updatedRec.passwordHash = hashUserPassword(newPassword);
+  }
+  users[email] = updatedRec;
+  saveUsersStore(users);
+
   const jwt = signSessionJwt(email);
-  res.setHeader('Set-Cookie', buildCookieHeader(req, jwt, SESSION_TTL_SECONDS));
+  res.setHeader('Set-Cookie', [
+    buildNamedCookieHeader(req, PENDING_2FA_COOKIE, '', 0),
+    buildCookieHeader(req, jwt, SESSION_TTL_SECONDS),
+  ]);
   console.log(`[vitrina/audit] ${formatCaracasTime()} LOGIN_OK ip=${ip} email=${email}`);
-  return res.json({ authenticated: true, email });
+  return res.json({
+    authenticated: true,
+    email,
+    hasPersonalPassword: Boolean(updatedRec.passwordHash),
+  });
+});
+
+app.post('/api/auth/change-password', requireAuth, (req, res) => {
+  const email = req.userSession.email;
+  const currentPassword = String(req.body?.currentPassword || '');
+  const newPassword = String(req.body?.newPassword || '').trim();
+
+  if (!currentPassword || !newPassword) {
+    return res.status(400).json({ error: 'Ingresa tu clave actual y la nueva clave personal.' });
+  }
+  if (newPassword.length < 8) {
+    return res.status(400).json({ error: 'La nueva clave personal debe tener al menos 8 caracteres.' });
+  }
+
+  const users = loadUsersStore();
+  const userRec = users[email] || {};
+  const validCurrent = userRec.passwordHash
+    ? verifyUserPasswordHash(currentPassword, userRec.passwordHash)
+    : constantTimeEquals(currentPassword, APP_ACCESS_TOKEN);
+
+  if (!validCurrent) {
+    return res.status(401).json({ error: 'La clave actual es incorrecta.' });
+  }
+
+  users[email] = {
+    ...userRec,
+    passwordHash: hashUserPassword(newPassword),
+    updatedAt: new Date().toISOString(),
+  };
+  saveUsersStore(users);
+  console.log(`[vitrina/audit] ${formatCaracasTime()} PASSWORD_CHANGED ip=${getClientIp(req)} email=${email}`);
+  return res.json({ ok: true, hasPersonalPassword: true });
 });
 
 app.get('/api/auth/me', (req, res) => {
@@ -358,7 +588,12 @@ app.get('/api/auth/me', (req, res) => {
   if (!session) {
     return res.status(401).json({ error: 'No autenticado' });
   }
-  return res.json({ authenticated: true, email: session.email });
+  const users = loadUsersStore();
+  return res.json({
+    authenticated: true,
+    email: session.email,
+    hasPersonalPassword: Boolean(users[session.email]?.passwordHash),
+  });
 });
 
 app.post('/api/auth/logout', (req, res) => {
@@ -366,7 +601,10 @@ app.post('/api/auth/logout', (req, res) => {
   if (session) {
     console.log(`[vitrina/audit] ${formatCaracasTime()} LOGOUT ip=${getClientIp(req)} email=${session.email}`);
   }
-  res.setHeader('Set-Cookie', buildCookieHeader(req, '', 0));
+  res.setHeader('Set-Cookie', [
+    buildNamedCookieHeader(req, PENDING_2FA_COOKIE, '', 0),
+    buildCookieHeader(req, '', 0),
+  ]);
   return res.json({ ok: true });
 });
 

@@ -15,12 +15,13 @@ import {
   AlertTriangle,
   LogOut,
   ShieldCheck,
-  KeyRound
+  KeyRound,
+  X
 } from 'lucide-react';
 import { api, type Product, VENDORS } from './OdooAPI';
 import './index.css';
 
-function VitrinaDashboard({ userEmail, onLogout }: { userEmail: string; onLogout: () => void }) {
+function VitrinaDashboard({ userEmail, onLogout, onOpenPasswordModal }: { userEmail: string; onLogout: () => void; onOpenPasswordModal: () => void }) {
   const [products, setProducts] = useState<Product[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -312,6 +313,10 @@ function VitrinaDashboard({ userEmail, onLogout }: { userEmail: string; onLogout
               Restaurar {ignoredIds.length} Ocultos
             </button>
           )}
+          <button className="button secondary" onClick={onOpenPasswordModal} style={{ borderColor: 'rgba(56, 189, 248, 0.45)', color: '#7dd3fc' }}>
+            <KeyRound size={16} />
+            Mi Clave
+          </button>
           <button className="button secondary" onClick={onLogout} style={{ borderColor: 'rgba(248, 113, 113, 0.45)', color: '#fca5a5' }}>
             <LogOut size={16} />
             Cerrar Sesión
@@ -624,10 +629,23 @@ function App() {
   const [checking, setChecking] = useState(true);
   const [userEmail, setUserEmail] = useState<string | null>(null);
   const [email, setEmail] = useState('');
-  const [token, setToken] = useState('');
+  const [password, setPassword] = useState('');
   const [totp, setTotp] = useState('');
+  const [newPersonalPass, setNewPersonalPass] = useState('');
+  const [step, setStep] = useState<'LOGIN' | '2FA_SETUP' | '2FA_VERIFY'>('LOGIN');
+  const [totpSecret, setTotpSecret] = useState('');
+  const [otpauthUri, setOtpauthUri] = useState('');
+  const [copiedSecret, setCopiedSecret] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+
+  // Modal cambiar clave personal
+  const [showPwdModal, setShowPwdModal] = useState(false);
+  const [curPwd, setCurPwd] = useState('');
+  const [nextPwd, setNextPwd] = useState('');
+  const [confirmPwd, setConfirmPwd] = useState('');
+  const [pwdMsg, setPwdMsg] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [savingPwd, setSavingPwd] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -649,6 +667,7 @@ function App() {
 
     const handleUnauthorized = () => {
       setUserEmail(null);
+      setStep('LOGIN');
       setAuthError('Tu sesión expiró. Ingresa nuevamente.');
     };
     window.addEventListener('onprotec:unauthorized', handleUnauthorized);
@@ -669,18 +688,31 @@ function App() {
         credentials: 'include',
         body: JSON.stringify({
           email: email.trim().toLowerCase(),
-          token,
-          totp: totp.trim(),
+          password,
         }),
       });
       const data = await res.json().catch(() => ({}));
-      if (!res.ok || !data?.authenticated) {
+      if (!res.ok) {
         setAuthError(data?.error || 'No se pudo iniciar sesión');
         return;
       }
-      setUserEmail(data.email);
-      setToken('');
-      setTotp('');
+      if (data?.require2faSetup) {
+        setTotpSecret(data.secret || '');
+        setOtpauthUri(data.otpauthUri || '');
+        setTotp('');
+        setNewPersonalPass('');
+        setStep('2FA_SETUP');
+        return;
+      }
+      if (data?.require2faVerify) {
+        setTotp('');
+        setStep('2FA_VERIFY');
+        return;
+      }
+      if (data?.authenticated) {
+        setUserEmail(data.email);
+        setPassword('');
+      }
     } catch {
       setAuthError('Error de conexión con el servidor');
     } finally {
@@ -688,13 +720,82 @@ function App() {
     }
   };
 
+  const handleVerify2fa = async (e: FormEvent) => {
+    e.preventDefault();
+    if (newPersonalPass && newPersonalPass.trim().length < 8) {
+      setAuthError('La clave personal debe tener al menos 8 caracteres.');
+      return;
+    }
+    setSubmitting(true);
+    setAuthError(null);
+    try {
+      const res = await fetch('/api/auth/2fa/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({
+          totp: totp.trim(),
+          ...(newPersonalPass.trim() ? { newPassword: newPersonalPass.trim() } : {}),
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.authenticated) {
+        setAuthError(data?.error || 'Código 2FA inválido');
+        return;
+      }
+      setUserEmail(data.email);
+      setPassword('');
+      setTotp('');
+      setNewPersonalPass('');
+      setStep('LOGIN');
+    } catch {
+      setAuthError('Error de conexión con el servidor');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleChangePassword = async (e: FormEvent) => {
+    e.preventDefault();
+    setPwdMsg(null);
+    if (nextPwd.trim().length < 8) {
+      setPwdMsg({ type: 'err', text: 'La nueva clave debe tener al menos 8 caracteres.' });
+      return;
+    }
+    if (nextPwd !== confirmPwd) {
+      setPwdMsg({ type: 'err', text: 'Las claves nuevas no coinciden.' });
+      return;
+    }
+    setSavingPwd(true);
+    try {
+      const res = await fetch('/api/auth/change-password', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({ currentPassword: curPwd, newPassword: nextPwd.trim() }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setPwdMsg({ type: 'err', text: data?.error || 'No se pudo cambiar la clave.' });
+        return;
+      }
+      setPwdMsg({ type: 'ok', text: 'Clave personal actualizada. A partir de ahora inicia sesión con tu nueva clave.' });
+      setCurPwd('');
+      setNextPwd('');
+      setConfirmPwd('');
+    } catch {
+      setPwdMsg({ type: 'err', text: 'Error de conexión con el servidor.' });
+    } finally {
+      setSavingPwd(false);
+    }
+  };
+
   const handleLogout = async () => {
     try {
       await fetch('/api/auth/logout', { method: 'POST', credentials: 'include' });
-    } catch {
-      // ignore network failure on logout
-    }
+    } catch {}
     setUserEmail(null);
+    setStep('LOGIN');
   };
 
   if (checking) {
@@ -708,13 +809,15 @@ function App() {
   if (!userEmail) {
     return (
       <div style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'linear-gradient(135deg, #0b1120 0%, #172554 100%)', padding: '1.5rem' }}>
-        <div style={{ width: '100%', maxWidth: '420px', background: '#0f172a', border: '1px solid rgba(148, 163, 184, 0.25)', borderRadius: '16px', padding: '2rem', boxShadow: '0 25px 50px -12px rgba(0, 0, 0, 0.6)', color: '#f8fafc' }}>
+        <div style={{ width: '100%', maxWidth: '430px', background: '#0f172a', border: '1px solid rgba(148, 163, 184, 0.25)', borderRadius: '16px', padding: '2rem', boxShadow: '0 25px 50px -12px rgba(0, 0, 0, 0.6)', color: '#f8fafc' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', marginBottom: '0.5rem' }}>
             <ShieldCheck size={28} color="#38bdf8" />
             <h1 style={{ fontSize: '1.25rem', fontWeight: 700, margin: 0 }}>Vitrina Digital OnProtec</h1>
           </div>
           <p style={{ fontSize: '0.875rem', color: '#94a3b8', marginTop: 0, marginBottom: '1.5rem' }}>
-            Acceso corporativo protegido con Token + 2FA (TOTP)
+            {step === 'LOGIN' && 'Ingresa con tu correo @onprotec.com y tu clave de acceso'}
+            {step === '2FA_SETUP' && 'Escanea el código QR en Google Authenticator o Authy e ingresa el código de 6 dígitos'}
+            {step === '2FA_VERIFY' && 'Ingresa el código de 6 dígitos de tu app autenticadora'}
           </p>
 
           {authError && (
@@ -723,68 +826,212 @@ function App() {
             </div>
           )}
 
-          <form onSubmit={handleLogin} style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
-            <div>
-              <label style={{ display: 'block', fontSize: '0.8rem', fontWeight: 600, color: '#cbd5e1', marginBottom: '0.35rem' }}>
-                Correo corporativo (@onprotec.com)
-              </label>
-              <input
-                type="email"
-                required
-                autoComplete="username"
-                placeholder="usuario@onprotec.com"
-                value={email}
-                onChange={(e) => setEmail(e.target.value)}
-                style={{ width: '100%', padding: '0.65rem 0.75rem', borderRadius: '8px', border: '1px solid #334155', background: '#1e293b', color: '#f8fafc', fontSize: '0.95rem', boxSizing: 'border-box' }}
-              />
-            </div>
+          {step === 'LOGIN' && (
+            <form onSubmit={handleLogin} style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+              <div>
+                <label style={{ display: 'block', fontSize: '0.8rem', fontWeight: 600, color: '#cbd5e1', marginBottom: '0.35rem' }}>
+                  Correo corporativo (@onprotec.com)
+                </label>
+                <input
+                  type="email"
+                  required
+                  autoComplete="username"
+                  placeholder="usuario@onprotec.com"
+                  value={email}
+                  onChange={(e) => setEmail(e.target.value)}
+                  style={{ width: '100%', padding: '0.65rem 0.75rem', borderRadius: '8px', border: '1px solid #334155', background: '#1e293b', color: '#f8fafc', fontSize: '0.95rem', boxSizing: 'border-box' }}
+                />
+              </div>
 
-            <div>
-              <label style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', fontSize: '0.8rem', fontWeight: 600, color: '#cbd5e1', marginBottom: '0.35rem' }}>
-                <KeyRound size={14} /> Token de acceso
-              </label>
-              <input
-                type="password"
-                required
-                autoComplete="current-password"
-                placeholder="Token asignado en Secret Vault"
-                value={token}
-                onChange={(e) => setToken(e.target.value)}
-                style={{ width: '100%', padding: '0.65rem 0.75rem', borderRadius: '8px', border: '1px solid #334155', background: '#1e293b', color: '#f8fafc', fontSize: '0.95rem', boxSizing: 'border-box' }}
-              />
-            </div>
+              <div>
+                <label style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', fontSize: '0.8rem', fontWeight: 600, color: '#cbd5e1', marginBottom: '0.35rem' }}>
+                  <KeyRound size={14} /> Clave de acceso (personal o inicial)
+                </label>
+                <input
+                  type="password"
+                  required
+                  autoComplete="current-password"
+                  placeholder="••••••••"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  style={{ width: '100%', padding: '0.65rem 0.75rem', borderRadius: '8px', border: '1px solid #334155', background: '#1e293b', color: '#f8fafc', fontSize: '0.95rem', boxSizing: 'border-box' }}
+                />
+              </div>
 
-            <div>
-              <label style={{ display: 'block', fontSize: '0.8rem', fontWeight: 600, color: '#cbd5e1', marginBottom: '0.35rem' }}>
-                Código 2FA (6 dígitos)
-              </label>
-              <input
-                type="text"
-                required
-                inputMode="numeric"
-                pattern="[0-9]{6}"
-                maxLength={6}
-                placeholder="000000"
-                value={totp}
-                onChange={(e) => setTotp(e.target.value.replace(/\D/g, '').slice(0, 6))}
-                style={{ width: '100%', padding: '0.65rem 0.75rem', borderRadius: '8px', border: '1px solid #334155', background: '#1e293b', color: '#f8fafc', fontSize: '1.1rem', letterSpacing: '0.25em', textAlign: 'center', boxSizing: 'border-box' }}
-              />
-            </div>
+              <button
+                type="submit"
+                disabled={submitting}
+                style={{ marginTop: '0.25rem', padding: '0.75rem', borderRadius: '8px', border: 'none', background: '#0284c7', color: '#ffffff', fontWeight: 600, fontSize: '0.95rem', cursor: submitting ? 'not-allowed' : 'pointer', opacity: submitting ? 0.7 : 1 }}
+              >
+                {submitting ? 'Verificando...' : 'Continuar'}
+              </button>
+            </form>
+          )}
 
-            <button
-              type="submit"
-              disabled={submitting}
-              style={{ marginTop: '0.25rem', padding: '0.75rem', borderRadius: '8px', border: 'none', background: '#0284c7', color: '#ffffff', fontWeight: 600, fontSize: '0.95rem', cursor: submitting ? 'not-allowed' : 'pointer', opacity: submitting ? 0.7 : 1 }}
-            >
-              {submitting ? 'Verificando...' : 'Ingresar a Vitrina'}
-            </button>
-          </form>
+          {step === '2FA_SETUP' && (
+            <form onSubmit={handleVerify2fa} style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+              {otpauthUri && (
+                <div style={{ display: 'flex', justifyContent: 'center', padding: '0.75rem', background: '#ffffff', borderRadius: '10px' }}>
+                  <img
+                    src={`https://api.qrserver.com/v1/create-qr-code/?size=190x190&data=${encodeURIComponent(otpauthUri)}`}
+                    alt="QR 2FA Google Authenticator"
+                    style={{ width: '175px', height: '175px' }}
+                  />
+                </div>
+              )}
+              {totpSecret && (
+                <div>
+                  <label style={{ display: 'block', fontSize: '0.75rem', color: '#94a3b8', marginBottom: '0.3rem' }}>
+                    Clave manual (si no puedes escanear el QR)
+                  </label>
+                  <div style={{ display: 'flex', gap: '0.5rem' }}>
+                    <code style={{ flex: 1, padding: '0.5rem', borderRadius: '6px', background: '#1e293b', color: '#38bdf8', fontSize: '0.75rem', wordBreak: 'break-all' }}>
+                      {totpSecret}
+                    </code>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          await navigator.clipboard.writeText(totpSecret);
+                          setCopiedSecret(true);
+                          setTimeout(() => setCopiedSecret(false), 2000);
+                        } catch {}
+                      }}
+                      style={{ padding: '0 0.75rem', borderRadius: '6px', border: '1px solid #334155', background: '#1e293b', color: '#f8fafc', fontSize: '0.75rem', cursor: 'pointer' }}
+                    >
+                      {copiedSecret ? 'Copiado' : 'Copiar'}
+                    </button>
+                  </div>
+                </div>
+              )}
+              <div>
+                <label style={{ display: 'block', fontSize: '0.8rem', fontWeight: 600, color: '#cbd5e1', marginBottom: '0.35rem' }}>
+                  Código 2FA (6 dígitos) *
+                </label>
+                <input
+                  type="text"
+                  required
+                  autoFocus
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  maxLength={6}
+                  placeholder="000000"
+                  value={totp}
+                  onChange={(e) => setTotp(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                  style={{ width: '100%', padding: '0.65rem 0.75rem', borderRadius: '8px', border: '1px solid #334155', background: '#1e293b', color: '#f8fafc', fontSize: '1.2rem', letterSpacing: '0.25em', textAlign: 'center', boxSizing: 'border-box' }}
+                />
+              </div>
+              <div>
+                <label style={{ display: 'block', fontSize: '0.8rem', fontWeight: 600, color: '#cbd5e1', marginBottom: '0.35rem' }}>
+                  Crear tu clave personal (opcional, mín. 8 caracteres)
+                </label>
+                <input
+                  type="password"
+                  autoComplete="new-password"
+                  placeholder="Déjalo vacío para cambiarla después"
+                  value={newPersonalPass}
+                  onChange={(e) => setNewPersonalPass(e.target.value)}
+                  style={{ width: '100%', padding: '0.6rem 0.75rem', borderRadius: '8px', border: '1px solid #334155', background: '#1e293b', color: '#f8fafc', fontSize: '0.9rem', boxSizing: 'border-box' }}
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={submitting || totp.length < 6}
+                style={{ padding: '0.75rem', borderRadius: '8px', border: 'none', background: '#0284c7', color: '#ffffff', fontWeight: 600, fontSize: '0.95rem', cursor: submitting ? 'not-allowed' : 'pointer', opacity: submitting ? 0.7 : 1 }}
+              >
+                {submitting ? 'Verificando...' : 'Activar 2FA e Ingresar'}
+              </button>
+              <button
+                type="button"
+                onClick={() => { setStep('LOGIN'); setAuthError(null); }}
+                style={{ background: 'transparent', border: 'none', color: '#94a3b8', fontSize: '0.85rem', cursor: 'pointer' }}
+              >
+                Volver
+              </button>
+            </form>
+          )}
+
+          {step === '2FA_VERIFY' && (
+            <form onSubmit={handleVerify2fa} style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+              <div>
+                <label style={{ display: 'block', fontSize: '0.8rem', fontWeight: 600, color: '#cbd5e1', marginBottom: '0.35rem' }}>
+                  Código 2FA (6 dígitos)
+                </label>
+                <input
+                  type="text"
+                  required
+                  autoFocus
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  maxLength={6}
+                  placeholder="000000"
+                  value={totp}
+                  onChange={(e) => setTotp(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                  style={{ width: '100%', padding: '0.65rem 0.75rem', borderRadius: '8px', border: '1px solid #334155', background: '#1e293b', color: '#f8fafc', fontSize: '1.2rem', letterSpacing: '0.25em', textAlign: 'center', boxSizing: 'border-box' }}
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={submitting || totp.length < 6}
+                style={{ padding: '0.75rem', borderRadius: '8px', border: 'none', background: '#0284c7', color: '#ffffff', fontWeight: 600, fontSize: '0.95rem', cursor: submitting ? 'not-allowed' : 'pointer', opacity: submitting ? 0.7 : 1 }}
+              >
+                {submitting ? 'Verificando...' : 'Ingresar a Vitrina'}
+              </button>
+              <button
+                type="button"
+                onClick={() => { setStep('LOGIN'); setAuthError(null); }}
+                style={{ background: 'transparent', border: 'none', color: '#94a3b8', fontSize: '0.85rem', cursor: 'pointer' }}
+              >
+                Volver
+              </button>
+            </form>
+          )}
         </div>
       </div>
     );
   }
 
-  return <VitrinaDashboard userEmail={userEmail} onLogout={handleLogout} />;
+  return (
+    <>
+      <VitrinaDashboard userEmail={userEmail} onLogout={handleLogout} onOpenPasswordModal={() => { setPwdMsg(null); setShowPwdModal(true); }} />
+      {showPwdModal && (
+        <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.65)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 9999, padding: '1rem' }}>
+          <div style={{ width: '100%', maxWidth: '400px', background: '#0f172a', border: '1px solid rgba(148,163,184,0.25)', borderRadius: '14px', padding: '1.5rem', color: '#f8fafc' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '1rem' }}>
+              <h3 style={{ margin: 0, fontSize: '1.05rem', display: 'flex', alignItems: 'center', gap: '0.5rem' }}>
+                <KeyRound size={18} color="#38bdf8" /> Cambiar Clave Personal
+              </h3>
+              <button type="button" onClick={() => setShowPwdModal(false)} style={{ background: 'transparent', border: 'none', color: '#94a3b8', cursor: 'pointer' }}>
+                <X size={18} />
+              </button>
+            </div>
+            {pwdMsg && (
+              <div style={{ padding: '0.65rem', borderRadius: '8px', marginBottom: '1rem', fontSize: '0.85rem', background: pwdMsg.type === 'ok' ? 'rgba(16,185,129,0.15)' : 'rgba(239,68,68,0.15)', color: pwdMsg.type === 'ok' ? '#6ee7b7' : '#fca5a5' }}>
+                {pwdMsg.text}
+              </div>
+            )}
+            <form onSubmit={handleChangePassword} style={{ display: 'flex', flexDirection: 'column', gap: '0.85rem' }}>
+              <div>
+                <label style={{ display: 'block', fontSize: '0.8rem', color: '#cbd5e1', marginBottom: '0.25rem' }}>Clave actual (compartida o personal)</label>
+                <input type="password" required value={curPwd} onChange={(e) => setCurPwd(e.target.value)} style={{ width: '100%', padding: '0.6rem', borderRadius: '8px', border: '1px solid #334155', background: '#1e293b', color: '#f8fafc', boxSizing: 'border-box' }} />
+              </div>
+              <div>
+                <label style={{ display: 'block', fontSize: '0.8rem', color: '#cbd5e1', marginBottom: '0.25rem' }}>Nueva clave personal (mín. 8 caracteres)</label>
+                <input type="password" required minLength={8} value={nextPwd} onChange={(e) => setNextPwd(e.target.value)} style={{ width: '100%', padding: '0.6rem', borderRadius: '8px', border: '1px solid #334155', background: '#1e293b', color: '#f8fafc', boxSizing: 'border-box' }} />
+              </div>
+              <div>
+                <label style={{ display: 'block', fontSize: '0.8rem', color: '#cbd5e1', marginBottom: '0.25rem' }}>Confirmar nueva clave</label>
+                <input type="password" required minLength={8} value={confirmPwd} onChange={(e) => setConfirmPwd(e.target.value)} style={{ width: '100%', padding: '0.6rem', borderRadius: '8px', border: '1px solid #334155', background: '#1e293b', color: '#f8fafc', boxSizing: 'border-box' }} />
+              </div>
+              <button type="submit" disabled={savingPwd} style={{ padding: '0.7rem', borderRadius: '8px', border: 'none', background: '#0284c7', color: '#ffffff', fontWeight: 600, cursor: savingPwd ? 'not-allowed' : 'pointer' }}>
+                {savingPwd ? 'Guardando...' : 'Guardar Clave Personal'}
+              </button>
+            </form>
+          </div>
+        </div>
+      )}
+    </>
+  );
 }
 
 export default App;
