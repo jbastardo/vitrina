@@ -47,18 +47,29 @@ export class OdooAPI {
   }
 
   async call(model: string, method: string, args: any[], kwargs: any = {}) {
-    const response = await axios.post('/api/odoo/call', {
-      model,
-      method,
-      args,
-      kwargs,
-    });
+    try {
+      const response = await axios.post(
+        '/api/odoo/call',
+        {
+          model,
+          method,
+          args,
+          kwargs,
+        },
+        { withCredentials: true }
+      );
 
-    if (response.data.error) {
-      throw new Error(response.data.error);
+      if (response.data.error) {
+        throw new Error(response.data.error);
+      }
+
+      return response.data.result;
+    } catch (err: any) {
+      if (err?.response?.status === 401) {
+        window.dispatchEvent(new Event('onprotec:unauthorized'));
+      }
+      throw err;
     }
-
-    return response.data.result;
   }
 
   async getVitrinaProducts(): Promise<Product[]> {

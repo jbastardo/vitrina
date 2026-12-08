@@ -1,4 +1,4 @@
-import { useEffect, useState, useMemo } from 'react';
+import { useEffect, useState, useMemo, type FormEvent } from 'react';
 import { 
   Package, 
   Search, 
@@ -12,12 +12,15 @@ import {
   ArrowDown,
   RotateCcw,
   Clock,
-  AlertTriangle
+  AlertTriangle,
+  LogOut,
+  ShieldCheck,
+  KeyRound
 } from 'lucide-react';
 import { api, type Product, VENDORS } from './OdooAPI';
 import './index.css';
 
-function App() {
+function VitrinaDashboard({ userEmail, onLogout }: { userEmail: string; onLogout: () => void }) {
   const [products, setProducts] = useState<Product[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -290,6 +293,9 @@ function App() {
           Control de Vitrina - Odoo
         </h1>
         <div className="header-actions">
+          <span style={{ fontSize: '0.85rem', color: 'var(--text-muted)', padding: '0 0.5rem', alignSelf: 'center' }}>
+            {userEmail}
+          </span>
           <button className="button secondary" onClick={() => window.location.reload()}>
             Recargar
           </button>
@@ -306,6 +312,10 @@ function App() {
               Restaurar {ignoredIds.length} Ocultos
             </button>
           )}
+          <button className="button secondary" onClick={onLogout} style={{ borderColor: 'rgba(248, 113, 113, 0.45)', color: '#fca5a5' }}>
+            <LogOut size={16} />
+            Cerrar Sesión
+          </button>
         </div>
       </header>
 
@@ -608,6 +618,173 @@ function App() {
       </div>
     </div>
   );
+}
+
+function App() {
+  const [checking, setChecking] = useState(true);
+  const [userEmail, setUserEmail] = useState<string | null>(null);
+  const [email, setEmail] = useState('');
+  const [token, setToken] = useState('');
+  const [totp, setTotp] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    fetch('/api/auth/me', { credentials: 'include' })
+      .then(async (res) => {
+        if (!res.ok) return null;
+        return res.json();
+      })
+      .then((data) => {
+        if (!active) return;
+        if (data?.authenticated && data?.email) {
+          setUserEmail(data.email);
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (active) setChecking(false);
+      });
+
+    const handleUnauthorized = () => {
+      setUserEmail(null);
+      setAuthError('Tu sesión expiró. Ingresa nuevamente.');
+    };
+    window.addEventListener('onprotec:unauthorized', handleUnauthorized);
+    return () => {
+      active = false;
+      window.removeEventListener('onprotec:unauthorized', handleUnauthorized);
+    };
+  }, []);
+
+  const handleLogin = async (e: FormEvent) => {
+    e.preventDefault();
+    setSubmitting(true);
+    setAuthError(null);
+    try {
+      const res = await fetch('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify({
+          email: email.trim().toLowerCase(),
+          token,
+          totp: totp.trim(),
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.authenticated) {
+        setAuthError(data?.error || 'No se pudo iniciar sesión');
+        return;
+      }
+      setUserEmail(data.email);
+      setToken('');
+      setTotp('');
+    } catch {
+      setAuthError('Error de conexión con el servidor');
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  const handleLogout = async () => {
+    try {
+      await fetch('/api/auth/logout', { method: 'POST', credentials: 'include' });
+    } catch {
+      // ignore network failure on logout
+    }
+    setUserEmail(null);
+  };
+
+  if (checking) {
+    return (
+      <div style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', background: '#0f172a', color: '#e2e8f0' }}>
+        Verificando sesión corporativa...
+      </div>
+    );
+  }
+
+  if (!userEmail) {
+    return (
+      <div style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', background: 'linear-gradient(135deg, #0b1120 0%, #172554 100%)', padding: '1.5rem' }}>
+        <div style={{ width: '100%', maxWidth: '420px', background: '#0f172a', border: '1px solid rgba(148, 163, 184, 0.25)', borderRadius: '16px', padding: '2rem', boxShadow: '0 25px 50px -12px rgba(0, 0, 0, 0.6)', color: '#f8fafc' }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', marginBottom: '0.5rem' }}>
+            <ShieldCheck size={28} color="#38bdf8" />
+            <h1 style={{ fontSize: '1.25rem', fontWeight: 700, margin: 0 }}>Vitrina Digital OnProtec</h1>
+          </div>
+          <p style={{ fontSize: '0.875rem', color: '#94a3b8', marginTop: 0, marginBottom: '1.5rem' }}>
+            Acceso corporativo protegido con Token + 2FA (TOTP)
+          </p>
+
+          {authError && (
+            <div style={{ background: 'rgba(239, 68, 68, 0.15)', border: '1px solid rgba(239, 68, 68, 0.4)', color: '#fca5a5', borderRadius: '8px', padding: '0.75rem', fontSize: '0.85rem', marginBottom: '1rem' }}>
+              {authError}
+            </div>
+          )}
+
+          <form onSubmit={handleLogin} style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
+            <div>
+              <label style={{ display: 'block', fontSize: '0.8rem', fontWeight: 600, color: '#cbd5e1', marginBottom: '0.35rem' }}>
+                Correo corporativo (@onprotec.com)
+              </label>
+              <input
+                type="email"
+                required
+                autoComplete="username"
+                placeholder="usuario@onprotec.com"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                style={{ width: '100%', padding: '0.65rem 0.75rem', borderRadius: '8px', border: '1px solid #334155', background: '#1e293b', color: '#f8fafc', fontSize: '0.95rem', boxSizing: 'border-box' }}
+              />
+            </div>
+
+            <div>
+              <label style={{ display: 'flex', alignItems: 'center', gap: '0.35rem', fontSize: '0.8rem', fontWeight: 600, color: '#cbd5e1', marginBottom: '0.35rem' }}>
+                <KeyRound size={14} /> Token de acceso
+              </label>
+              <input
+                type="password"
+                required
+                autoComplete="current-password"
+                placeholder="Token asignado en Secret Vault"
+                value={token}
+                onChange={(e) => setToken(e.target.value)}
+                style={{ width: '100%', padding: '0.65rem 0.75rem', borderRadius: '8px', border: '1px solid #334155', background: '#1e293b', color: '#f8fafc', fontSize: '0.95rem', boxSizing: 'border-box' }}
+              />
+            </div>
+
+            <div>
+              <label style={{ display: 'block', fontSize: '0.8rem', fontWeight: 600, color: '#cbd5e1', marginBottom: '0.35rem' }}>
+                Código 2FA (6 dígitos)
+              </label>
+              <input
+                type="text"
+                required
+                inputMode="numeric"
+                pattern="[0-9]{6}"
+                maxLength={6}
+                placeholder="000000"
+                value={totp}
+                onChange={(e) => setTotp(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                style={{ width: '100%', padding: '0.65rem 0.75rem', borderRadius: '8px', border: '1px solid #334155', background: '#1e293b', color: '#f8fafc', fontSize: '1.1rem', letterSpacing: '0.25em', textAlign: 'center', boxSizing: 'border-box' }}
+              />
+            </div>
+
+            <button
+              type="submit"
+              disabled={submitting}
+              style={{ marginTop: '0.25rem', padding: '0.75rem', borderRadius: '8px', border: 'none', background: '#0284c7', color: '#ffffff', fontWeight: 600, fontSize: '0.95rem', cursor: submitting ? 'not-allowed' : 'pointer', opacity: submitting ? 0.7 : 1 }}
+            >
+              {submitting ? 'Verificando...' : 'Ingresar a Vitrina'}
+            </button>
+          </form>
+        </div>
+      </div>
+    );
+  }
+
+  return <VitrinaDashboard userEmail={userEmail} onLogout={handleLogout} />;
 }
 
 export default App;
